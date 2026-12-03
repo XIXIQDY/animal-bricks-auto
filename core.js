@@ -82,6 +82,19 @@
           Math.abs(c.x-group[0].x-i*pitch)<pitch*.2))slots=group;
       }
     }
+    if(!slots){
+      // New builds join the dark rims of adjacent square slots into one component.
+      for(const c of dark.filter(c=>c.y>im.height*.45&&c.y<im.height*.85&&
+        c.w>im.width*.25&&c.w<im.width*.8&&c.h>12&&c.area/(c.w*c.h)>.65)){
+        const n=Math.round(c.w/c.h);
+        if(n<5||n>7||Math.abs(c.w/c.h-n)>.6)continue;
+        const pitch=c.w/n;
+        const group=Array.from({length:n},(_,i)=>({...c,x:c.x+i*pitch,w:pitch}));
+        if(group.every(s=>Math.max(...sample(im,[s.x+s.w/2,s.y+s.h/2]))<70)){
+          slots=group;break;
+        }
+      }
+    }
     if (!slots) throw Error("未找到完整的 5 至 7 个空工位，请等待箱子耗尽或使用手动定位");
     const slotY=slots[0].y, slotH=slots[0].h;
     const blue=components(im,(r,g,b)=>b>r+25 && b>g+8 && b>80);
@@ -135,17 +148,36 @@
     }
     const left=rails.find(c=>c.x<row[0].x);
     const right=[...rails].reverse().find(c=>c.x>row.at(-1).x);
-    if(!left||!right) throw Error("砖区边界未找到，请使用手动定位");
-    const x=left.x+left.w, y=Math.min(left.y,right.y)+8;
-    const bottom=Math.min(left.y+left.h,right.y+right.h)-8;
+    const openBoard=!left||!right;
+    const x=openBoard?im.width*.08:left.x+left.w;
+    const y=openBoard?slotY*.1:Math.min(left.y,right.y)+8;
+    const bottom=openBoard?slotY*.72:Math.min(left.y+left.h,right.y+right.h)-8;
+    const rightEdge=openBoard?im.width*.92:right.x;
     const config={
       size:[im.width,im.height], columns,
       slots:slots.map(c=>[c.x+c.w/2,c.y+c.h/2]), radius:Math.max(3,Math.round(slotH*.13)),
       first:[row[0].x+row[0].w/2,row[0].y-dy*.36],
-      pitch:[pitch,dy], board:[x,y,right.x-x,bottom-y],
-      ground:[right.x+right.w+12, bottom],
+      pitch:[pitch,dy], board:[x,y,rightEdge-x,bottom-y],
+      ground:[openBoard?im.width*.95:right.x+right.w+12, bottom],
+      exposure:openBoard?"perimeter":"bottom",
     };
     return finalize(im,config);
+  }
+  function tutorialButton(im){
+    const rows=components(im,(r,g,b)=>Math.max(r,g,b)<70,3).filter(c=>
+      c.y>im.height*.45&&c.y<im.height*.85&&c.w>im.width*.25&&
+      c.w/c.h>4.3&&c.w/c.h<7.6&&c.area/(c.w*c.h)>.65);
+    for(const row of rows){
+      const pitch=row.w/Math.round(row.w/row.h);
+      if(Math.max(...sample(im,[row.x+pitch*.5,row.y+row.h*.5]))>=28)continue;
+      const hand=components(im,(r,g,b)=>Math.min(r,g,b)>225).find(c=>
+        c.y>row.y+row.h&&c.y<row.y+row.h+pitch*1.5&&
+        c.x>row.x&&c.x+c.w<row.x+row.w&&
+        c.w>pitch*.95&&c.w<pitch*1.8&&c.h>pitch*.75&&c.h<pitch*1.8&&
+        c.area/(c.w*c.h)>.3);
+      if(hand)return [hand.x+hand.w*.3,hand.y+hand.h*.35];
+    }
+    return null;
   }
   function finalize(im, config) {
     const [w,h]=config.size;
@@ -177,7 +209,7 @@
     if(im.width!==c.size[0]||im.height!==c.size[1]) throw Error("画面尺寸改变，请重新定位");
     const empty=c.slots.map((p,i)=>difference(patch(im,[p[0]-c.radius,p[1]-c.radius,
       c.radius*2+1,c.radius*2+1]),c.empty[i])<20 ? i : -1).filter(i=>i>=0);
-    const palette=[],boxes=[];
+    const palette=[],boxes=[],following={};
     const supply=Array.from({length:c.columns},(_,col)=>{
       const p=[c.first[0]+col*c.pitch[0],c.first[1]];
       const w=Math.max(8,Math.round(c.pitch[0]*.48));
@@ -195,6 +227,7 @@
       let label=palette.findIndex(q=>distance(q.lab,l)<14);
       if(label<0){label=palette.length;palette.push({lab:l,color});}
       if(row===0) boxes.push({p,col,label,color});
+      else following[col]=label;
     }
     const scores=palette.map(()=>0), bg=lab(c.background);
     const [bx,by,bw,bh]=c.board, step=Math.max(2,Math.round(bw/160));
@@ -227,10 +260,31 @@
         }
       }
     }
+    if(c.exposure==="perimeter"){
+      scores.fill(0);
+      // Ignore narrow seams between tiles; probe a full tile pitch on every side.
+      const probe=Math.max(step*2,Math.round(c.pitch[0]*.26));
+      for(let x=bx+probe;x<bx+bw-probe;x+=step)
+        for(let y=by+probe;y<by+bh-probe;y+=step){
+          const result=classify(pixel(im,x,y));
+          if(result.label<0)continue;
+          if([[x-probe,y],[x+probe,y],[x,y-probe],[x,y+probe]].some(p=>
+            distance(classify(pixel(im,...p)).lab,bg)<12))scores[result.label]++;
+        }
+    }
     for(let y=by;y<by+bh;y+=Math.max(1,bh/20))
       for(let x=bx;x<bx+bw;x+=Math.max(1,bw/20)) signature.push(...pixel(im,x,y));
     const stable=c.guards ? c.guards.filter(g=>difference(patch(im,g.rect),g.pixels)<18).length : 0;
-    return {empty,boxes,scores,count,signature,supply,slotCount:c.slots.length,
+    const workers=palette.map(()=>0);
+    const slotPitch=(c.slots.at(-1)[0]-c.slots[0][0])/(c.slots.length-1);
+    c.slots.forEach((p,i)=>{
+      if(empty.includes(i))return;
+      const color=lab(sample(im,[p[0],p[1]-slotPitch*.72],2));
+      let best=-1,d=18;
+      palette.forEach((q,j)=>{const n=distance(color,q.lab);if(n<d){d=n;best=j;}});
+      if(best>=0)workers[best]++;
+    });
+    return {empty,boxes,scores,count,signature,supply,workers,following,slotCount:c.slots.length,
       guard:!!c.guards&&stable>=Math.ceil(c.guards.length*.7)};
   }
   class Policy {
@@ -261,8 +315,15 @@
       }
       if(!o.empty.length)return {wait:"工位已满，等待消耗"};
       // Fill every available slot; demand only sets the order of placement.
+      const priority=b=>{
+        const assigned=o.workers?.[b.label]||0;
+        const direct=(o.scores[b.label]||0)/(1+assigned)**2;
+        const next=o.following?.[b.col];
+        const queued=next===undefined?0:(o.scores[next]||0)/(1+(o.workers?.[next]||0))*.12;
+        return direct+queued-assigned*.5;
+      };
       const b=o.boxes.filter(b=>!(this.blocked[b.col]>now))
-        .sort((a,b)=>(o.scores[b.label]||0)-(o.scores[a.label]||0))[0];
+        .sort((a,b)=>priority(b)-priority(a))[0];
       return b?{box:b}:{wait:o.boxes.length?"等待箱子冷却":"等待可用箱子"};
     }
     clicked(b,o,now){
@@ -325,14 +386,204 @@
     "000010000000000000001100011",
     "000010000000000000000000000",
   ];
+  const homeStartMask=[
+    "0000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000",
+    "0001111111000000100000101010000000010100",
+    "0000000000001100101000011110000000010000",
+    "0000000000001011001101000011101000111000",
+    "0000110110001000000100001100000110010100",
+    "0000100000001101111000010101000010010000",
+    "0000100000000101000000010101000110011000",
+    "0000000000001011000001010101001000011000",
+    "0001000000000001001001001011000000001100",
+  ];
+  function homeStart(im){
+    const whites=components(im,(r,g,b)=>Math.min(r,g,b)>225);
+    for(const c of whites.filter(c=>c.y>im.height*.7&&c.w>im.width*.2&&
+      c.w/c.h>2.6&&c.w/c.h<3.5)){
+      if(!whites.some(w=>w.y<c.y&&w.y>c.y-c.h*1.6&&
+        w.w>c.w*.55&&w.w<c.w*.85&&Math.abs(w.x+w.w/2-c.x-c.w/2)<c.w*.1))continue;
+      for(const sx of [-.5,0,.5])for(const sy of [-.5,0,.5]){
+        let expected=0,actual=0,overlap=0;
+        for(let y=0;y<10;y++)for(let x=0;x<40;x++){
+          const dark=Math.max(...pixel(im,c.x+(x+8.5+sx)*c.w/56,
+            c.y+(y+3.5+sy)*c.h/18))<90;
+          const target=homeStartMask[y][x]==="1";
+          if(dark)actual++;if(target)expected++;if(dark&&target)overlap++;
+        }
+        if(overlap/expected>.56&&overlap/Math.max(1,actual)>.56)
+          return [c.x+c.w/2,c.y+c.h/2];
+      }
+    }
+    return null;
+  }
+  function challengeButtons(im){
+    const pieces=components(im,(r,g,b)=>r>190&&g<65&&b<65)
+      .filter(c=>c.w>im.width*.012&&c.h>5).sort((a,b)=>a.y-b.y||a.x-b.x);
+    const joined=[];
+    for(const c of pieces){
+      const previous=joined.find(p=>Math.abs(p.y-c.y)<3&&Math.abs(p.h-c.h)<4&&
+        c.x>=p.x+p.w&&c.x-p.x-p.w<Math.max(4,c.h*.35));
+      if(previous){previous.w=c.x+c.w-previous.x;previous.h=Math.max(previous.h,c.h);}
+      else joined.push({...c});
+    }
+    const buttons=joined.filter(c=>
+      c.y>im.height*.2&&c.y<im.height*.98&&c.w>im.width*.035&&
+      c.w<im.width*.2&&c.w/c.h>2.2&&c.w/c.h<3.5);
+    if(buttons.length<4)return [];
+    const typicalHeight=buttons.map(c=>c.h).sort((a,b)=>a-b)[Math.floor(buttons.length/2)];
+    const sorted=buttons.filter(c=>Math.abs(c.h-typicalHeight)<typicalHeight*.3)
+      .sort((a,b)=>a.y-b.y||a.x-b.x);
+    const rows=[];
+    for(const c of sorted){
+      let row=rows.find(r=>Math.abs(r[0].y-c.y)<c.h*.5);
+      if(!row){row=[];rows.push(row);}row.push(c);
+    }
+    const complete=rows.filter(r=>r.length===2);
+    if(complete.length<2||rows.some(r=>r.length>2))return [];
+    const centers=complete[0].sort((a,b)=>a.x-b.x).map(c=>c.x+c.w/2);
+    if(rows.some(row=>row.some(c=>!centers.some(x=>Math.abs(x-c.x-c.w/2)<c.w*.2))))return [];
+    return rows.flatMap(row=>centers.map(x=>[x,row[0].y+row[0].h/2]));
+  }
+  function challengeConfirm(im){
+    const red=components(im,(r,g,b)=>r>190&&g<65&&b<65);
+    const gray=components(im,(r,g,b)=>r>200&&r<235&&Math.max(r,g,b)-Math.min(r,g,b)<8);
+    const white=components(im,(r,g,b)=>Math.min(r,g,b)>225);
+    for(const c of red.filter(c=>c.w>im.width*.065&&c.y>im.height*.4&&
+      c.w/c.h>3.3&&c.w/c.h<4.2)){
+      if(!gray.some(g=>g.w>c.w*1.5&&g.w<c.w*1.9&&g.h<c.h*1.8&&
+        g.h>c.h&&g.y<c.y-c.h&&g.y>c.y-c.h*3&&Math.abs(g.x+g.w/2-c.x-c.w/2)<c.w*.1))continue;
+      if(!white.some(w=>Math.abs(w.x+w.w/2-c.x-c.w/2)<c.w*.1&&
+        Math.abs(w.w-c.w)<c.w*.1&&w.y>c.y+c.h&&w.y<c.y+c.h*2))continue;
+      return [c.x+c.w/2,c.y+c.h/2];
+    }
+    return null;
+  }
+  function foremanDialog(im){
+    const red=components(im,(r,g,b)=>r>190&&g<65&&b<65);
+    const whites=components(im,(r,g,b)=>Math.min(r,g,b)>225);
+    const grays=components(im,(r,g,b)=>r>200&&r<240&&Math.max(r,g,b)-Math.min(r,g,b)<10);
+    for(const c of red.filter(c=>c.y>im.height*.55&&c.w>im.width*.065&&
+      c.w/c.h>3&&c.w/c.h<4.6)){
+      const gray=grays.find(g=>g.y<c.y&&g.y>c.y-c.h*4&&
+        g.h>c.h*1.7&&g.w>c.w*1.4&&g.w<c.w*2.5&&
+        Math.abs(g.x+g.w/2-c.x-c.w/2)<c.w*.15);
+      const cancel=whites.find(w=>w.y>c.y+c.h&&w.y<c.y+c.h*2.8&&
+        Math.abs(w.w-c.w)<c.w*.15&&Math.abs(w.x+w.w/2-c.x-c.w/2)<c.w*.1);
+      if(!gray||!cancel)continue;
+      const center=c.x+c.w/2;
+      const arrows=whites.filter(w=>w.y<gray.y-gray.h*.25&&w.y>gray.y-gray.h*1.8&&
+        w.w>c.w*.1&&w.w<c.w*.3&&w.h>w.w*.8&&w.h<w.w*1.5&&
+        w.area/(w.w*w.h)>.35&&w.area/(w.w*w.h)<.8);
+      const right=arrows.find(w=>w.x>center+c.w*.5);
+      const pink=components(im,(r,g,b)=>r>160&&b>130&&g<r*.8&&g<b*.85)
+        .find(p=>p.y<gray.y&&p.y>im.height*.15&&p.w>c.w*.15&&p.w<c.w*.6&&
+          Math.abs(p.x+p.w/2-center)<c.w*.25&&p.h>c.h*.15);
+      if(right){
+        return pink?{kind:"select",point:[center,c.y+c.h/2]}:
+          {kind:"foreman-right",point:[right.x+right.w/2,right.y+right.h/2]};
+      }
+      if(pink)return {kind:"immediate-challenge",point:[center,c.y+c.h/2]};
+    }
+    return null;
+  }
+  function completedChallenge(im){
+    if(foremanDialog(im))return null;
+    const challenge=challengeConfirm(im);
+    if(!challenge)return null;
+    const red=components(im,(r,g,b)=>r>190&&g<65&&b<65).find(c=>
+      Math.abs(c.x+c.w/2-challenge[0])<2&&Math.abs(c.y+c.h/2-challenge[1])<2);
+    if(!red)return null;
+    const gray=components(im,(r,g,b)=>r>200&&r<235&&Math.max(r,g,b)-Math.min(r,g,b)<8)
+      .find(g=>g.w>red.w*1.5&&g.w<red.w*1.9&&g.y<red.y-red.h&&
+        g.y>red.y-red.h*3&&Math.abs(g.x+g.w/2-challenge[0])<red.w*.1);
+    if(!gray)return null;
+    const checks=components(im,(r,g,b)=>g>120&&g>r*1.25&&g>b*1.4).filter(c=>
+      c.x>gray.x+gray.w*.4&&c.x<gray.x+gray.w*.75&&
+      c.y>gray.y+gray.h*.25&&c.y+c.h<gray.y+gray.h+2&&
+      c.w>red.w*.035&&c.w<red.w*.2&&c.h>red.h*.2&&c.h<red.h*.8);
+    if(!checks.length)return null;
+    const cancel=components(im,(r,g,b)=>Math.min(r,g,b)>225).find(c=>
+      Math.abs(c.x+c.w/2-challenge[0])<red.w*.1&&Math.abs(c.w-red.w)<red.w*.1&&
+      c.y>red.y+red.h&&c.y<red.y+red.h*2);
+    return cancel?[cancel.x+cancel.w/2,cancel.y+cancel.h/2]:null;
+  }
+  function challengeMenu(im){
+    const points=challengeButtons(im);
+    if(points.length!==6)return null;
+    const gap=points[2][1]-points[0][1],col=points[1][0]-points[0][0];
+    const yellow=components(im,(r,g,b)=>r>170&&g>150&&b<100);
+    const completed=points.map(p=>yellow.some(c=>
+      c.x>p[0]-col*.5&&c.x+c.w<p[0]-col*.12&&
+      c.y>p[1]-gap*.95&&c.y+c.h<p[1]-gap*.7&&c.area>im.width*.005));
+    const triangles=components(im,(r,g,b)=>Math.min(r,g,b)>210).filter(c=>
+      c.y>points[4][1]+gap*.12&&c.x>im.width*.55&&c.x<im.width*.75&&
+      c.w>im.width*.02&&c.w<im.width*.07&&c.h>im.width*.025&&c.h<im.width*.08);
+    const triangle=triangles.find(c=>{
+      const left=pixel(im,c.x+c.w*.2,c.y+c.h*.5);
+      const tip=pixel(im,c.x+c.w*.85,c.y+c.h*.5);
+      return Math.min(...left)>210&&Math.min(...tip)>210&&
+        c.area/(c.w*c.h)>.4&&c.area/(c.w*c.h)<.75;
+    });
+    const signature=[];
+    for(const p of points)for(const dx of [-.2,0,.2])
+      signature.push(...sample(im,[p[0]+dx*col,p[1]-gap*.45],2));
+    return {points,completed,signature,next:triangle?[triangle.x+triangle.w/2,triangle.y+triangle.h/2]:null};
+  }
+  class ChallengeNavigator{
+    constructor(saved){
+      this.signature=Array.isArray(saved?.signature)?saved.signature:null;
+      this.index=Number.isInteger(saved?.index)&&saved.index>=0&&saved.index<=6?saved.index:0;
+      this.selected=Number.isInteger(saved?.selected)&&saved.selected>=0&&saved.selected<6?saved.selected:null;
+      this.paging=!!saved?.paging;this.started=!!saved?.started;
+    }
+    snapshot(){return {signature:this.signature,index:this.index,selected:this.selected,paging:this.paging,started:this.started};}
+    decide(menu){
+      // Animation, resizing and completion badges can alter the same-page pixels.
+      // Only a requested page turn may reset the completed level cursor.
+      if(!this.signature)this.signature=[...menu.signature];
+      if(this.paging&&difference(this.signature,menu.signature)>15){
+        this.signature=[...menu.signature];this.index=0;this.selected=null;this.paging=false;this.started=false;
+      }
+      if(this.paging)return menu.next?{point:menu.next,kind:"page"}:{wait:"等待下一页关卡"};
+      if(this.started&&this.selected!==null)this.completed();
+      this.signature=[...menu.signature];
+      while(this.index<menu.points.length&&menu.completed[this.index])this.index++;
+      if(this.index>=menu.points.length)return menu.next?{point:menu.next,kind:"page"}:{wait:"本页已完成，等待翻页按钮"};
+      return {point:menu.points[this.index],kind:"details",index:this.index};
+    }
+    clicked(action){
+      if(action.kind==="details"){this.selected=action.index;this.started=false;}
+      if(action.kind==="page")this.paging=true;
+    }
+    completed(){
+      if(this.selected!==null)this.index=Math.max(this.index,this.selected+1);
+      this.selected=null;this.started=false;
+    }
+  }
+  function pinkForeman(im){
+    const challenge=challengeConfirm(im);
+    if(!challenge)return null;
+    const c=components(im,(r,g,b)=>r>190&&g<65&&b<65).find(c=>
+      Math.abs(c.x+c.w/2-challenge[0])<2&&Math.abs(c.y+c.h/2-challenge[1])<2);
+    if(!c)return null;
+    const pink=components(im,(r,g,b)=>r>150&&b>100&&r>g*1.25&&b>g*1.1)
+      .filter(p=>p.y>c.y-c.h*3&&p.y<c.y-c.h&&
+        p.x>challenge[0]-c.w*.7&&p.x<challenge[0]+c.w*.7&&
+        p.w>c.w*.04&&p.w<c.w*.25&&p.h>c.h*.08&&p.h<c.h*.65)
+      .sort((a,b)=>Math.abs(a.x+a.w/2-challenge[0])-Math.abs(b.x+b.w/2-challenge[0]));
+    return pink.length?[pink[0].x+pink[0].w/2,pink[0].y+pink[0].h/2]:null;
+  }
   function nextLevel(im){
     const candidates=components(im,(r,g,b)=>r>225&&g>225&&b>225)
-      .filter(c=>c.y>im.height*.6&&c.w>im.width*.12&&c.w/c.h>3.2&&c.w/c.h<4.4);
+      .filter(c=>c.y>im.height*.55&&c.w>im.width*.12&&c.w/c.h>3&&c.w/c.h<4.8);
     for(const c of candidates){
-      for(const sx of [-.5,0,.5])for(const sy of [-.5,0,.5]){
+      for(const scale of [.85,1,1.15])for(const sx of [-.5,0,.5])for(const sy of [-.5,0,.5]){
       let overlap=0,expected=0,actual=0;
       for(let y=0;y<9;y++)for(let x=0;x<27;x++){
-        const dark=pixel(im,c.x+(x+18.5+sx)*c.w/64,c.y+(y+5.5+sy)*c.h/18)[0]<120;
+        const dark=pixel(im,c.x+(31.5+(x-13+sx)*scale)*c.w/64,
+          c.y+(9.5+(y-4+sy)*scale)*c.h/18)[0]<120;
         const target=nextGlyph[y][x]==="1";
         if(dark)actual++;if(target)expected++;if(dark&&target)overlap++;
       }
@@ -361,6 +612,7 @@
     "000000000000101100100100010000101101110000000000",
   ];
   function failureDialog(im){
+    if(challengeConfirm(im))return null;
     const red=(r,g,b)=>r>180&&g<80&&b<80;
     const revive=components(im,red).filter(c=>c.w>im.width*.15&&c.w/c.h>3.3&&c.w/c.h<4.5);
     if(!revive.length)return null;
@@ -411,6 +663,15 @@
       if(diagonals>=7&&Math.max(...pixel(im,p[0]-c.w*.8,p[1]))<70)return p;
     }
     return null;
+  }
+  function reviveButton(im){
+    const dialog=failureDialog(im);
+    if(dialog?.name!=="cancel")return null;
+    const red=components(im,(r,g,b)=>r>180&&g<80&&b<80);
+    const c=red.find(c=>c.w>im.width*.15&&c.w/c.h>3.3&&c.w/c.h<4.5&&
+      Math.abs(c.x+c.w/2-dialog.point[0])<c.w*.08&&
+      dialog.point[1]-c.y>c.h*1.5&&dialog.point[1]-c.y<c.h*2.8);
+    return c?[c.x+c.w/2,c.y+c.h/2]:null;
   }
   const certificateMask=[
     "0000000000000011000000010000000000000000",
@@ -514,7 +775,7 @@
   }
   function unlockButtons(im){
     const gold=components(im,(r,g,b)=>r>170&&g>100&&g<210&&b<135)
-      .filter(c=>c.y>im.height*.5&&c.y<im.height*.87&&c.w>im.width*.045&&
+      .filter(c=>c.y>im.height*.5&&c.y<im.height*.87&&c.w>im.width*.025&&
         c.w<im.width*.15&&c.w/c.h>.8&&c.w/c.h<1.15&&c.area/(c.w*c.h)>.4);
     // Require the white video glyph inside the gold, striped unlock tile.
     return gold.filter(c=>{
@@ -523,7 +784,7 @@
         for(let x=c.x+c.w*.23;x<c.x+c.w*.77;x+=2){
           total++;if(Math.min(...pixel(im,x,y))>225)white++;
         }
-      return white/total>.4;
+      return white/total>.3;
     }).sort((a,b)=>a.x-b.x).map(c=>({point:[c.x+c.w/2,c.y+c.h/2],side:c.x+c.w/2<im.width/2?"left":"right"}));
   }
   class UnlockFlow {
@@ -532,6 +793,10 @@
     decide({get,buttons,slots},now){
       const p=this.pending;
       if(p){
+        if(!get&&slots>p.slots){
+          this.completed.add(p.side);this.pending=null;
+          return {confirmed:true};
+        }
         if(get){
           if(now-p.at<4000)return {wait:"等待获取槽位响应"};
           if(p.getAttempts>=3)return {stop:"获取槽位未响应"};
@@ -579,7 +844,7 @@
     add(true);add(false);
     return slots.length>c.slots.length?{...c,slots,empty}:c;
   }
-  const api={lab,pixel,sample,patch,difference,automatic,finalize,observe,Policy,components,canRun,refreshSupply,nextLevel,failureDialog,failureClose,certificateConfirm,restartButton,getSlotButton,unlockButtons,UnlockFlow,extendSlots};
+  const api={lab,pixel,sample,patch,difference,automatic,finalize,observe,Policy,components,canRun,refreshSupply,tutorialButton,homeStart,challengeButtons,challengeConfirm,foremanDialog,pinkForeman,completedChallenge,challengeMenu,ChallengeNavigator,nextLevel,failureDialog,failureClose,reviveButton,certificateConfirm,restartButton,getSlotButton,unlockButtons,UnlockFlow,extendSlots};
   if(typeof module!=="undefined"&&module.exports)module.exports=api;
   else scope.AnimalBricksCore=api;
 })(typeof window!=="undefined"?window:this);
