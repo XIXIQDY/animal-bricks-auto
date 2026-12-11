@@ -80,6 +80,7 @@
   let foremanPicked=false,foremanAt=0;
   let foremanTapKey=null,foremanTapAttempts=0;
   let completedCancelAttempts=0;
+  let failureCounted=false,skipFailedLevel=false;
   let revivalUsed=false,revivalAt=0;
   let templates={},lastTemplate=0,retries=0,lastShape=null;
   let lastFrame=null,lastObservation=null,lastFrameAt=null;
@@ -423,7 +424,7 @@
         return;
       }
       const menu=matched?.name==="stop"?null:C.challengeMenu?.(im);
-      if(menu){skipDetail=false;completedCancelAttempts=0;}
+      if(menu){skipDetail=false;completedCancelAttempts=0;failureCounted=false;skipFailedLevel=false;}
       const navigation=menu?challengeNavigator.decide(menu):null;
       if(menu)persistProgress();
       if(navigation?.wait){
@@ -481,10 +482,34 @@
       }
       const restart=matched?.name==="stop"?null:C.restartButton?.(im);
       if(restart){
+        if(!failureCounted){
+          failureCounted=true;
+          skipFailedLevel=challengeNavigator.failed()>=3;
+          persistProgress();
+        }
+        if(skipFailedLevel){
+          const home=C.components(im,(r,g,b)=>Math.min(r,g,b)>220).find(c=>
+            c.y>restart[1]&&c.y-restart[1]<c.h*3&&
+            Math.abs(c.x+c.w/2-restart[0])<c.w*.1&&c.w/c.h>3&&c.w/c.h<4.6);
+          if(home&&Date.now()-restartClickAt>=4000){
+            await tap([home.x+home.w/2,home.y+home.h/2],im,350,active,restartAttempts%2?"touch":"mouse");
+            if(!active())return;
+            restartClickAt=Date.now();restartAttempts++;actions++;
+            challengeNavigator.skip();persistProgress();skipDetail=true;
+          }
+          message("本关失败三次 · 返回首页并跳过");
+          if(active())setTimeout(()=>loop(id),900);
+          return;
+        }
         if(Date.now()-restartClickAt>=4000){
-          if(restartAttempts>=3)return stop("重新开始按钮未响应 · 已停止重复点击");
+          if(restartAttempts>=3){
+            restartAttempts=0;restartClickAt=Date.now()+6000;
+            message("重新开始暂未响应 · 等待后自动重试");
+            if(active())setTimeout(()=>loop(id),900);
+            return;
+          }
           if(!restartAttempts&&typeof unlockFlow!=="undefined")unlockFlow.reset();
-          clearMarks();await tap(restart,im,250,active,restartAttempts?"touch":"mouse");
+          clearMarks();await tap(restart,im,350,active,restartAttempts%2?"touch":"mouse");
           if(!active())return;
           restartClickAt=Date.now();restartAttempts++;actions++;retries++;
           revivalUsed=false;revivalAt=0;
@@ -498,6 +523,12 @@
         return;
       }
       restartAttempts=0;
+      if(failureCounted){
+        try{
+          const ready=C.automatic(im);
+          if(C.canRun(C.observe(im,ready))){failureCounted=false;skipFailedLevel=false;}
+        }catch{}
+      }
       if(matched?.name!=="stop"&&typeof unlockFlow!=="undefined"){
         const get=C.getSlotButton(im),buttons=get?[]:C.unlockButtons(im);
         if(get||buttons.length||unlockFlow.pending){
@@ -746,7 +777,7 @@
       image=canvas.toDataURL("image/png");
     }
     const observation=lastObservation?{...lastObservation,signature:undefined,supply:undefined}:null;
-    const diagnostic={version:"0.2.55",time:new Date().toISOString(),status:status.textContent,
+    const diagnostic={version:"0.2.59",time:new Date().toISOString(),status:status.textContent,
       running,actions,frameTime:lastFrameAt,image,observation,captureError,history:[...history]};
     const url=URL.createObjectURL(new Blob([JSON.stringify({config,templates,diagnostic},null,2)],{type:"application/json"}));
     const a=document.createElement("a");a.href=url;a.download="animal-bricks-settings.json";a.click();
@@ -775,7 +806,7 @@
       .compact:hover,.compact:focus-within{opacity:.85}
       @media(max-width:480px){.panel{width:244px;padding:8px;top:max(8px,env(safe-area-inset-top));bottom:auto}button{width:32px;height:34px}.row{gap:5px}.tip{bottom:auto;top:calc(100% + 6px)}}
     </style>
-    <section class="panel compact"><header><span>搬砖助手 0.2.55</span><span id="count" class="muted">0 次</span>${button("collapse","chevron","展开搬砖助手")}</header>
+    <section class="panel compact"><header><span>搬砖助手 0.2.59</span><span id="count" class="muted">0 次</span>${button("collapse","chevron","展开搬砖助手")}</header>
       <div class="body"><div class="row">${button("locate","locate","自动定位")}${button("manual","hand","手动定位")}${button("verify","check","确认定位")}${button("start","play","开始或暂停")}${button("templates","image","画面设置")}${button("export","download","导出现场诊断")}</div>
       <div class="row settings"><label>箱子<select id="columns"><option value="3">3 列</option><option value="4">4 列</option><option value="5">5 列</option></select></label>
       <label>时限<select id="hours"><option value="1080">18 小时</option><option value="5">5 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="1440">24 小时</option></select></label></div>

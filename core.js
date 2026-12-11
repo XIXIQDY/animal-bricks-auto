@@ -98,12 +98,12 @@
     if (!slots) throw Error("未找到完整的 5 至 7 个空工位，请等待箱子耗尽或使用手动定位");
     const slotY=slots[0].y, slotH=slots[0].h;
     const blue=components(im,(r,g,b)=>b>r+25 && b>g+8 && b>80);
-    const bases=blue.filter(c=>c.y>slotY+slotH && c.w>slots[0].w*.35 &&
+    const slotPitch=(slots.at(-1).x-slots[0].x)/(slots.length-1);
+    const bases=blue.filter(c=>c.y>slotY+slotH && c.y<slotY+slotH+slotPitch*2.5&&c.w>slots[0].w*.35&&c.w<slotPitch*1.1 &&
       c.h<c.w*1.1 && c.x>slots[0].x-slots[0].w &&
       c.x<slots.at(-1).x+slots.at(-1).w).sort((a,b)=>a.y-b.y);
     let row=bases.length?bases.filter(c=>Math.abs(c.y-bases[0].y)<slotH*.3).sort((a,b)=>a.x-b.x):[];
     // Blue box faces join their bases; horizontal base strips stay separated.
-    const slotPitch=(slots.at(-1).x-slots[0].x)/(slots.length-1);
     let strip=null;
     for(let yy=Math.round(slotY+slotH+slotPitch*.8);
       yy<Math.min(im.height,slotY+slotH+slotPitch*1.8);yy++){
@@ -117,14 +117,15 @@
           start=-1;
         }
       }
-      if(runs.length<3||runs.length>5)continue;
-      const pitch=(runs.at(-1).x-runs[0].x)/(runs.length-1);
+      if(runs.length<1||runs.length>5)continue;
+      const pitch=runs.length>1?(runs.at(-1).x-runs[0].x)/(runs.length-1):slotPitch;
+      if(pitch>slotPitch*1.35||pitch<slotPitch*.6)continue;
       if(!runs.every((r,i)=>Math.abs(r.x-runs[0].x-i*pitch)<pitch*.12))continue;
       // Use the top of the base, not its wider lower bevel.
       if(runs.some(r=>r.w<slotPitch*.65))continue;
       if(!strip||runs.length>strip.runs.length)strip={runs};
     }
-    if(strip&&strip.runs.length>row.length)row=strip.runs;
+    if(strip&&(strip.runs.length>row.length||strip.runs[0].y<row[0]?.y))row=strip.runs;
     if(!row.length)throw Error("未找到箱子底部，请使用手动定位");
     if(columns&&row.length!==columns) throw Error("箱子列数不匹配，请选择正确列数");
     columns=row.length;
@@ -245,6 +246,8 @@
       matches.set(key,result);return result;
     };
     const signature=[];
+    const bottomScores=palette.map(()=>0);
+    const bottomHits=[];
     for(let x=bx;x<bx+bw;x+=step) {
       const localGround=lab(sample(im,[x,by+bh+8],2));
       let bottom=-1,run=0;
@@ -256,10 +259,16 @@
         if(bottom<0&&run>=3)bottom=y+step*2;
         if(best>=0) {
           count++;
-          if(bottom>=0&&bottom-y<Math.max(8,bw/24)) scores[best]++;
+          if(bottom>=0&&bottom-y<Math.max(8,bw/24)){
+            scores[best]++;
+            bottomHits.push({label:best,y});
+          }
         }
       }
     }
+    const lowest=bottomHits.length?Math.max(...bottomHits.map(p=>p.y)):-1;
+    for(const hit of bottomHits)
+      if(lowest-hit.y<=Math.max(step*3,bw/24))bottomScores[hit.label]++;
     if(c.exposure==="perimeter"){
       scores.fill(0);
       // Ignore narrow seams between tiles; probe a full tile pitch on every side.
@@ -284,11 +293,11 @@
       palette.forEach((q,j)=>{const n=distance(color,q.lab);if(n<d){d=n;best=j;}});
       if(best>=0)workers[best]++;
     });
-    return {empty,boxes,scores,count,signature,supply,workers,following,slotCount:c.slots.length,
+    return {empty,boxes,scores,bottomScores,count,signature,supply,workers,following,slotCount:c.slots.length,
       guard:!!c.guards&&stable>=Math.ceil(c.guards.length*.7)};
   }
   class Policy {
-    constructor(){this.pending=null;this.blocked={};this.failed=0;this.change=0;this.last=null;this.bad=0;this.blank=0;}
+    constructor(){this.pending=null;this.blocked={};this.failed=0;this.change=0;this.last=null;this.bad=0;this.blank=0;this.waitingSince=null;}
     decide(o,now) {
       if(!this.last||difference(this.last,o.signature)>1.2)this.change=now;
       this.last=o.signature;
@@ -323,23 +332,34 @@
         return direct+queued-assigned*.5;
       };
       const available=o.boxes.filter(b=>!(this.blocked[b.col]>now));
-      const useful=available.filter(b=>(o.scores[b.label]||0)>0);
+      const lowest=available.filter(b=>(o.bottomScores?.[b.label]||0)>0);
+      const useful=lowest.length?lowest:available.filter(b=>(o.scores[b.label]||0)>0);
       const uncover=available.filter(b=>{
         const next=o.following?.[b.col];
         return next!==undefined&&(o.scores[next]||0)>0&&!(o.workers?.[next]>0);
       });
       const activeWorkers=(o.workers||[]).some((n,i)=>n>0&&(o.scores[i]||0)>0);
+      if(useful.length||!activeWorkers)this.waitingSince=null;
+      else if(this.waitingSince===null)this.waitingSince=now;
+      const waiting=this.waitingSince===null?0:now-this.waitingSince;
       let candidates=useful.length?useful:uncover;
-      if(!useful.length&&activeWorkers&&o.empty.length<=1&&now-this.change<15000)
+      if(!useful.length&&activeWorkers&&o.empty.length<=1&&waiting<3000)
         return {wait:"保留空位，等待所需颜色"};
       if(!candidates.length){
-        if(activeWorkers&&now-this.change<8000)return {wait:"等待工人打开新的颜色"};
+        if(activeWorkers&&waiting<1500)return {wait:"等待工人打开新的颜色"};
         candidates=available;
       }
-      const b=candidates.sort((a,b)=>priority(b)-priority(a))[0];
+      const b=candidates.sort((a,b)=>{
+        if(lowest.length){
+          const rank=box=>(o.bottomScores[box.label]||0)/(1+(o.workers?.[box.label]||0))**2;
+          return rank(b)-rank(a)||priority(b)-priority(a);
+        }
+        return priority(b)-priority(a);
+      })[0];
       return b?{box:b}:{wait:o.boxes.length?"等待箱子冷却":"等待可用箱子"};
     }
     clicked(b,o,now){
+      this.waitingSince=null;
       this.pending={col:b.col,empty:[...o.empty],until:now+5000,
         source:o.supply?.[b.col]?[...o.supply[b.col]]:null,previous:null};
       this.blocked[b.col]=now+1500;
@@ -668,9 +688,11 @@
       this.done=Array.from({length:6},(_,i)=>["sheep","camel"].filter(name=>saved?.done?.[i]?.includes(name)));
       this.foreman=["sheep","camel"].includes(saved?.foreman)?saved.foreman:null;
       this.skipped=Array.isArray(saved?.skipped)?saved.skipped.filter(i=>Number.isInteger(i)&&i>=0&&i<6):[];
+      this.failures=Array.from({length:6},(_,i)=>Math.max(0,Number(saved?.failures?.[i])||0));
     }
     target(){return this.done[this.selected??this.index]?.includes("sheep")?"camel":"sheep";}
-    snapshot(){return {signature:this.signature,index:this.index,selected:this.selected,paging:this.paging,started:this.started,dual:this.dual,done:this.done,foreman:this.foreman,skipped:this.skipped};}
+    snapshot(){return {signature:this.signature,index:this.index,selected:this.selected,paging:this.paging,started:this.started,dual:this.dual,done:this.done,foreman:this.foreman,skipped:this.skipped,failures:this.failures};}
+    failed(){const i=this.selected??this.index;return i<6?++this.failures[i]:0;}
     skip(){if(this.selected!==null){this.skipped.push(this.selected);this.index=Math.max(this.index,this.selected+1);}this.selected=null;this.started=false;this.foreman=null;}
     decide(menu){
       // Animation, resizing and completion badges can alter the same-page pixels.
@@ -680,6 +702,7 @@
         this.signature=[...menu.signature];this.index=0;this.selected=null;this.paging=false;this.started=false;
         this.done=Array.from({length:6},()=>[]);
         this.skipped=[];
+        this.failures=Array(6).fill(0);
       }
       if(this.paging)return menu.next?{point:menu.next,kind:"page"}:{wait:"等待下一页关卡"};
       if(!this.dual&&this.started&&this.selected!==null)this.completed();
