@@ -128,7 +128,7 @@
     if(!row.length)throw Error("未找到箱子底部，请使用手动定位");
     if(columns&&row.length!==columns) throw Error("箱子列数不匹配，请选择正确列数");
     columns=row.length;
-    const pitch=(row.at(-1).x-row[0].x)/(columns-1);
+    const pitch=columns>1?(row.at(-1).x-row[0].x)/(columns-1):slotPitch;
     const next=row[0].h===1?null:bases.find(c=>c.y>row[0].y+slotH*.55);
     const dy=next ? next.y-row[0].y : pitch*1.08;
     const rails=[];
@@ -184,7 +184,7 @@
     const inside=p=>p[0]>=0&&p[1]>=0&&p[0]<w&&p[1]<h;
     if (!config.slots.every(inside)||!inside(config.first)||!inside(config.ground))
       throw Error("定位点超出游戏画面");
-    if(config.pitch.some(n=>n<10)) throw Error("箱子间距太小");
+    if(config.pitch.some(n=>!Number.isFinite(n)||n<10)) throw Error("箱子间距无效");
     const [x,y,bw,bh]=config.board;
     if(x<0||y<0||bw<20||bh<20||x+bw>w||y+bh>h) throw Error("砖区范围无效");
     config.background=sample(im,config.ground);
@@ -314,7 +314,7 @@
         return {wait:"未确认入位"};
       }
       if(!o.empty.length)return {wait:"工位已满，等待消耗"};
-      // Fill every available slot; demand only sets the order of placement.
+      // Preserve the final slot for useful colors while existing workers advance.
       const priority=b=>{
         const assigned=o.workers?.[b.label]||0;
         const direct=(o.scores[b.label]||0)/(1+assigned)**2;
@@ -322,8 +322,21 @@
         const queued=next===undefined?0:(o.scores[next]||0)/(1+(o.workers?.[next]||0))*.12;
         return direct+queued-assigned*.5;
       };
-      const b=o.boxes.filter(b=>!(this.blocked[b.col]>now))
-        .sort((a,b)=>priority(b)-priority(a))[0];
+      const available=o.boxes.filter(b=>!(this.blocked[b.col]>now));
+      const useful=available.filter(b=>(o.scores[b.label]||0)>0);
+      const uncover=available.filter(b=>{
+        const next=o.following?.[b.col];
+        return next!==undefined&&(o.scores[next]||0)>0&&!(o.workers?.[next]>0);
+      });
+      const activeWorkers=(o.workers||[]).some((n,i)=>n>0&&(o.scores[i]||0)>0);
+      let candidates=useful.length?useful:uncover;
+      if(!useful.length&&activeWorkers&&o.empty.length<=1&&now-this.change<15000)
+        return {wait:"保留空位，等待所需颜色"};
+      if(!candidates.length){
+        if(activeWorkers&&now-this.change<8000)return {wait:"等待工人打开新的颜色"};
+        candidates=available;
+      }
+      const b=candidates.sort((a,b)=>priority(b)-priority(a))[0];
       return b?{box:b}:{wait:o.boxes.length?"等待箱子冷却":"等待可用箱子"};
     }
     clicked(b,o,now){
@@ -337,6 +350,13 @@
   }
   function refreshSupply(im,previous){
     if(!previous?.guards)return null;
+    try{
+      const fresh=automatic(im);
+      const observed=observe(im,fresh);
+      if(fresh.columns<=2&&canRun(observed)&&observed.boxes.length){
+        return fresh;
+      }
+    }catch{}
     const sx=im.width/previous.size[0],sy=im.height/previous.size[1];
     const point=p=>[p[0]*sx,p[1]*sy];
     const c={...previous,size:[im.width,im.height],slots:previous.slots.map(point),
@@ -460,7 +480,35 @@
     }
     return null;
   }
-  function foremanDialog(im){
+  const foremanNames=[
+    ["00100010000111000100000100001100","01111111000100011101000100011100","00011000000111001110001111001100","00001000000111001111001001001100","01111111000101000100001001111111","00001000000111000100001110001100","11111111100101101111000110011110","00011000000100000100000111111111","00001000000101000100001100101101","00000000000001000000000000000000"],
+    ["00001000000011101111000111000100","00001000000000101101100001111111","01001001000100111001000101110000","01001001000101000110000101011000","11001000100111101101100101001011","10001000100011111001100001101110","10001000110000101111100001001000","00001000000110101001101101001000","00001000000000101111100001001001","00111000000011001001000011001111"],
+  ];
+  function allowedForeman(im,c,gray){
+    // Match only the nameplate lettering, not shared hat or progress-bar colors.
+    for(const wf of [.28,.3,.32,.34,.36,.38,.4])for(const hf of [.25,.3,.35,.4,.45,.5]){
+      const w=c.w*wf,h=c.h*hf;
+      for(let cy=Math.max(h,gray.y-c.h*7);cy<gray.y-c.h*3;cy+=Math.max(.5,c.h*.02)){
+        for(const dx of [-.02,0,.02]){
+          const cx=c.x+c.w*(.5+dx);
+          if(pixel(im,cx-w*.65,cy)[0]>80||pixel(im,cx+w*.65,cy)[0]>80)continue;
+          let actual=0;const overlap=[0,0],expected=[0,0];
+          for(let y=0;y<10;y++)for(let x=0;x<32;x++){
+            const rgb=pixel(im,cx+((x+.5)/32-.5)*w,cy+((y+.5)/10-.5)*h);
+            const white=Math.min(...rgb)>100;
+            if(white)actual++;
+            for(let k=0;k<2;k++)if(foremanNames[k][y][x]==="1"){
+              expected[k]++;if(white)overlap[k]++;
+            }
+          }
+          const match=overlap.findIndex((n,k)=>n/expected[k]>.61&&n/Math.max(1,actual)>.61);
+          if(match>=0)return ["sheep","camel"][match];
+        }
+      }
+    }
+    return null;
+  }
+  function foremanDialog(im,wanted=null,reselect=false,direction="right"){
     const red=components(im,(r,g,b)=>r>190&&g<65&&b<65);
     const whites=components(im,(r,g,b)=>Math.min(r,g,b)>225);
     const grays=components(im,(r,g,b)=>r>200&&r<240&&Math.max(r,g,b)-Math.min(r,g,b)<10);
@@ -477,14 +525,53 @@
         w.w>c.w*.1&&w.w<c.w*.3&&w.h>w.w*.8&&w.h<w.w*1.5&&
         w.area/(w.w*w.h)>.35&&w.area/(w.w*w.h)<.8);
       const right=arrows.find(w=>w.x>center+c.w*.5);
-      const pink=components(im,(r,g,b)=>r>160&&b>130&&g<r*.8&&g<b*.85)
-        .find(p=>p.y<gray.y&&p.y>im.height*.15&&p.w>c.w*.15&&p.w<c.w*.6&&
-          Math.abs(p.x+p.w/2-center)<c.w*.25&&p.h>c.h*.15);
+      const left=arrows.find(w=>w.x+w.w<center-c.w*.5);
+      const allowed=allowedForeman(im,c,gray);
+      if(reselect&&wanted&&(left||right)){
+        if(allowed===wanted)return {kind:"select",foreman:allowed,point:[center,c.y+c.h/2]};
+        if(direction==="left"){
+          if(left)return {kind:"foreman-left",point:[left.x+left.w/2,left.y+left.h/2]};
+          return {kind:"scan-right",point:null};
+        }
+        if(right)return {kind:"foreman-right",point:[right.x+right.w/2,right.y+right.h/2]};
+        return {kind:"foreman-unavailable",point:[cancel.x+cancel.w/2,cancel.y+cancel.h/2]};
+      }
+      if(wanted&&!allowed&&!reselect)return {kind:"foreman-cancel",point:[cancel.x+cancel.w/2,cancel.y+cancel.h/2]};
       if(right){
-        return pink?{kind:"select",point:[center,c.y+c.h/2]}:
+        return allowed&&(!wanted||allowed===wanted)?{kind:"select",foreman:allowed,point:[center,c.y+c.h/2]}:
           {kind:"foreman-right",point:[right.x+right.w/2,right.y+right.h/2]};
       }
-      if(pink)return {kind:"immediate-challenge",point:[center,c.y+c.h/2]};
+      if(allowed&&(!wanted||allowed===wanted))return {kind:"immediate-challenge",foreman:allowed,point:[center,c.y+c.h/2]};
+      if(left&&wanted)return {kind:"foreman-left",point:[left.x+left.w/2,left.y+left.h/2]};
+      return {kind:"foreman-cancel",point:[cancel.x+cancel.w/2,cancel.y+cancel.h/2]};
+    }
+    return null;
+  }
+  function successHome(im){
+    const title=components(im,(r,g,b)=>r>200&&g>190&&b<65)
+      .filter(c=>c.y<im.height*.16&&c.w>im.width*.025&&c.h>im.height*.02);
+    if(title.length<3)return null;
+    const mask=[
+      "000000000001000000000000011111000010000000000000",
+      "000000000000011100011100000100001111100000000000",
+      "000000000001000100010100010001001010100000000000",
+      "000000000001101100011100010001001010100000000000",
+      "000000000001010000000000010001000001000000000000",
+      "000000000000011100000000010001001000100000000000",
+    ];
+    const buttons=components(im,(r,g,b)=>Math.min(r,g,b)>225).filter(c=>
+      c.y>im.height*.7&&c.w>im.width*.15&&c.w/c.h>3.2&&c.w/c.h<4.2);
+    for(const c of buttons){
+      for(const sx of [-.5,0,.5])for(const sy of [-.5,0,.5]){
+        let overlap=0,actual=0,expected=0;
+        for(let y=0;y<6;y++)for(let x=0;x<48;x++){
+          const dark=pixel(im,c.x+(x+.5+sx)*c.w/48,c.y+(y+4.5+sy)*c.h/13)[0]<170;
+          const target=mask[y][x]==="1";
+          if(dark)actual++;if(target)expected++;if(dark&&target)overlap++;
+        }
+        if(overlap/expected>.7&&overlap/Math.max(1,actual)>.55)
+          return [c.x+c.w/2,c.y+c.h/2];
+      }
     }
     return null;
   }
@@ -494,6 +581,7 @@
     if(!challenge)return null;
     const red=components(im,(r,g,b)=>r>190&&g<65&&b<65).find(c=>
       Math.abs(c.x+c.w/2-challenge[0])<2&&Math.abs(c.y+c.h/2-challenge[1])<2);
+    if(!red)return null;
     if(!red)return null;
     const gray=components(im,(r,g,b)=>r>200&&r<235&&Math.max(r,g,b)-Math.min(r,g,b)<8)
       .find(g=>g.w>red.w*1.5&&g.w<red.w*1.9&&g.y<red.y-red.h&&
@@ -508,6 +596,45 @@
       Math.abs(c.x+c.w/2-challenge[0])<red.w*.1&&Math.abs(c.w-red.w)<red.w*.1&&
       c.y>red.y+red.h&&c.y<red.y+red.h*2);
     return cancel?[cancel.x+cancel.w/2,cancel.y+cancel.h/2]:null;
+  }
+  function completedAllowedDetails(im){
+    const cancel=completedChallenge(im),challenge=challengeConfirm(im);
+    if(!cancel||!challenge)return null;
+    const red=components(im,(r,g,b)=>r>190&&g<65&&b<65).find(c=>
+      Math.abs(c.x+c.w/2-challenge[0])<2&&Math.abs(c.y+c.h/2-challenge[1])<2);
+    if(!red)return null;
+    const gray=components(im,(r,g,b)=>r>200&&r<235&&Math.max(r,g,b)-Math.min(r,g,b)<8)
+      .find(g=>g.w>red.w*1.5&&g.w<red.w*1.9&&g.y<red.y-red.h&&
+        g.y>red.y-red.h*3&&Math.abs(g.x+g.w/2-challenge[0])<red.w*.1);
+    if(!gray)return null;
+    const inside=c=>c.x>gray.x&&c.x+c.w<gray.x+gray.w&&c.y>gray.y&&c.y+c.h<gray.y+gray.h;
+    const hats=components(im,(r,g,b)=>(r>160&&b>150&&g<r*.6&&g<b*.65)||
+      (b>160&&b>r*1.8&&b>g*1.7)).filter(c=>inside(c)&&c.w>red.w*.035&&c.h>red.h*.05);
+    const checks=components(im,(r,g,b)=>g>120&&g>r*1.25&&g>b*1.4).filter(inside);
+    if(!hats.length)return null;
+    if(!hats.every(h=>checks.some(c=>c.x>h.x&&c.x<h.x+h.w+red.w*.1&&
+      c.y>h.y&&c.y<h.y+red.h*.85)))return null;
+    return {point:cancel};
+  }
+  function unavailableDetails(im){
+    if(foremanDialog(im))return null;
+    const red=components(im,(r,g,b)=>r>190&&g<65&&b<65).find(c=>
+      c.y>im.height*.55&&c.w>im.width*.12&&c.w/c.h>3.3&&c.w/c.h<4.2);
+    if(!red)return null;
+    const challenge=[red.x+red.w/2,red.y+red.h/2];
+    const gray=components(im,(r,g,b)=>r>200&&r<235&&Math.max(r,g,b)-Math.min(r,g,b)<8)
+      .find(g=>g.w>red.w*1.5&&g.w<red.w*1.9&&g.h>red.h&&g.h<red.h*1.8&&
+        g.y<red.y-red.h&&g.y>red.y-red.h*3&&Math.abs(g.x+g.w/2-challenge[0])<red.w*.1);
+    if(!gray)return null;
+    const hats=components(im,(r,g,b)=>r>150&&g<100&&b<100).filter(c=>
+      c.x>gray.x+gray.w*.35&&c.x+c.w<gray.x+gray.w*.65&&
+      c.y>gray.y&&c.y+c.h<gray.y+gray.h&&c.w>red.w*.07&&c.w<red.w*.25&&c.h>red.h*.1);
+    if(hats.length!==1)return null;
+    const occupied=components(im,(r,g,b)=>Math.max(r,g,b)<150).filter(c=>
+      c.x>gray.x&&c.x+c.w<gray.x+gray.w&&c.y>gray.y&&c.y+c.h<gray.y+gray.h&&
+      c.w>red.w*.04&&c.h>red.h*.1);
+    if(occupied.some(c=>Math.abs(c.x+c.w/2-challenge[0])>red.w*.2))return null;
+    return [challenge[0],red.y+red.h*2.1];
   }
   function challengeMenu(im){
     const points=challengeButtons(im);
@@ -537,19 +664,27 @@
       this.index=Number.isInteger(saved?.index)&&saved.index>=0&&saved.index<=6?saved.index:0;
       this.selected=Number.isInteger(saved?.selected)&&saved.selected>=0&&saved.selected<6?saved.selected:null;
       this.paging=!!saved?.paging;this.started=!!saved?.started;
+      this.dual=!!saved?.dual;
+      this.done=Array.from({length:6},(_,i)=>["sheep","camel"].filter(name=>saved?.done?.[i]?.includes(name)));
+      this.foreman=["sheep","camel"].includes(saved?.foreman)?saved.foreman:null;
+      this.skipped=Array.isArray(saved?.skipped)?saved.skipped.filter(i=>Number.isInteger(i)&&i>=0&&i<6):[];
     }
-    snapshot(){return {signature:this.signature,index:this.index,selected:this.selected,paging:this.paging,started:this.started};}
+    target(){return this.done[this.selected??this.index]?.includes("sheep")?"camel":"sheep";}
+    snapshot(){return {signature:this.signature,index:this.index,selected:this.selected,paging:this.paging,started:this.started,dual:this.dual,done:this.done,foreman:this.foreman,skipped:this.skipped};}
+    skip(){if(this.selected!==null){this.skipped.push(this.selected);this.index=Math.max(this.index,this.selected+1);}this.selected=null;this.started=false;this.foreman=null;}
     decide(menu){
       // Animation, resizing and completion badges can alter the same-page pixels.
       // Only a requested page turn may reset the completed level cursor.
       if(!this.signature)this.signature=[...menu.signature];
       if(this.paging&&difference(this.signature,menu.signature)>15){
         this.signature=[...menu.signature];this.index=0;this.selected=null;this.paging=false;this.started=false;
+        this.done=Array.from({length:6},()=>[]);
+        this.skipped=[];
       }
       if(this.paging)return menu.next?{point:menu.next,kind:"page"}:{wait:"等待下一页关卡"};
-      if(this.started&&this.selected!==null)this.completed();
+      if(!this.dual&&this.started&&this.selected!==null)this.completed();
       this.signature=[...menu.signature];
-      while(this.index<menu.points.length&&menu.completed[this.index])this.index++;
+      while(this.index<menu.points.length&&(this.dual?this.done[this.index].length===2||this.skipped.includes(this.index):menu.completed[this.index]))this.index++;
       if(this.index>=menu.points.length)return menu.next?{point:menu.next,kind:"page"}:{wait:"本页已完成，等待翻页按钮"};
       return {point:menu.points[this.index],kind:"details",index:this.index};
     }
@@ -558,6 +693,15 @@
       if(action.kind==="page")this.paging=true;
     }
     completed(){
+      if(this.dual){
+        if(this.selected!==null&&this.started&&this.foreman){
+          const done=this.done[this.selected];
+          if(!done.includes(this.foreman))done.push(this.foreman);
+          if(done.length===2){this.index=Math.max(this.index,this.selected+1);this.selected=null;}
+        }
+        this.started=false;this.foreman=null;
+        return;
+      }
       if(this.selected!==null)this.index=Math.max(this.index,this.selected+1);
       this.selected=null;this.started=false;
     }
@@ -587,7 +731,8 @@
         const target=nextGlyph[y][x]==="1";
         if(dark)actual++;if(target)expected++;if(dark&&target)overlap++;
       }
-      if(overlap/expected>.68&&overlap/Math.max(1,actual)>.68)
+      if((overlap/expected>.68&&overlap/Math.max(1,actual)>.68)||
+        (overlap/expected>.6&&overlap/Math.max(1,actual)>.85))
         return [c.x+c.w/2,c.y+c.h/2];
       }
     }
@@ -722,15 +867,15 @@
   function restartButton(im){
     const red=components(im,(r,g,b)=>r>200&&g<60&&b<60);
     const title=red.filter(c=>c.y<im.height*.25&&c.h>im.height*.03);
-    if(title.length<4||Math.max(...title.map(c=>c.x+c.w))-Math.min(...title.map(c=>c.x))<im.width*.2)return null;
+    if(title.length<3||Math.max(...title.map(c=>c.x+c.w))-Math.min(...title.map(c=>c.x))<im.width*.12)return null;
     const whites=components(im,(r,g,b)=>r>220&&g>220&&b>220);
     for(const c of red.filter(c=>c.y>im.height*.65&&c.w>im.width*.15&&c.w/c.h>3.2&&c.w/c.h<4.4)){
       if(!whites.some(w=>Math.abs(w.x+w.w/2-c.x-c.w/2)<c.w*.08&&
         w.y>c.y+c.h*1.1&&w.y<c.y+c.h*2.6&&Math.abs(w.w-c.w)<c.w*.1))continue;
-      for(const sx of [-.3,0,.3])for(const sy of [-.3,0,.3]){
+      for(const sx of [-.6,-.3,0,.3,.6])for(const sy of [-.6,-.3,0,.3,.6]){
         let expected=0,actual=0,overlap=0;
         for(let y=0;y<10;y++)for(let x=0;x<40;x++){
-          const bright=Math.min(...pixel(im,c.x+(x+.5+sx)*c.w/40,c.y+(y+3.5+sy)*c.h/16))>180;
+          const bright=Math.min(...pixel(im,c.x+(x+.5+sx)*c.w/40,c.y+(y+3.5+sy)*c.h/16))>140;
           const target=restartMask[y][x]==="1";
           if(bright)actual++;if(target)expected++;if(bright&&target)overlap++;
         }
@@ -844,7 +989,7 @@
     add(true);add(false);
     return slots.length>c.slots.length?{...c,slots,empty}:c;
   }
-  const api={lab,pixel,sample,patch,difference,automatic,finalize,observe,Policy,components,canRun,refreshSupply,tutorialButton,homeStart,challengeButtons,challengeConfirm,foremanDialog,pinkForeman,completedChallenge,challengeMenu,ChallengeNavigator,nextLevel,failureDialog,failureClose,reviveButton,certificateConfirm,restartButton,getSlotButton,unlockButtons,UnlockFlow,extendSlots};
+  const api={lab,pixel,sample,patch,difference,automatic,finalize,observe,Policy,components,canRun,refreshSupply,tutorialButton,homeStart,successHome,challengeButtons,challengeConfirm,foremanDialog,pinkForeman,completedChallenge,completedAllowedDetails,unavailableDetails,challengeMenu,ChallengeNavigator,nextLevel,failureDialog,failureClose,reviveButton,certificateConfirm,restartButton,getSlotButton,unlockButtons,UnlockFlow,extendSlots};
   if(typeof module!=="undefined"&&module.exports)module.exports=api;
   else scope.AnimalBricksCore=api;
 })(typeof window!=="undefined"?window:this);

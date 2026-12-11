@@ -71,11 +71,15 @@
   let savedProgress=null;
   try{savedProgress=JSON.parse(localStorage.getItem(PROGRESS_KEY)||"null");}catch{}
   const challengeNavigator=new C.ChallengeNavigator(savedProgress);
+  challengeNavigator.dual=true;
+  let reselectForeman=true,foremanScanDirection="left",skipDetail=false;
   function persistProgress(){
     try{localStorage.setItem(PROGRESS_KEY,JSON.stringify(challengeNavigator.snapshot()));}catch{}
   }
   let completedClickAt=0;
   let foremanPicked=false,foremanAt=0;
+  let foremanTapKey=null,foremanTapAttempts=0;
+  let completedCancelAttempts=0;
   let revivalUsed=false,revivalAt=0;
   let templates={},lastTemplate=0,retries=0,lastShape=null;
   let lastFrame=null,lastObservation=null,lastFrameAt=null;
@@ -299,41 +303,112 @@
         if(t&&t.size[0]===im.width&&t.size[1]===im.height &&
           C.difference(C.patch(im,t.rect),t.pixels)<8){matched={name,t};break;}
       }
-      const confirm=matched?.name==="stop"?null:C.certificateConfirm(im);
-      const workerDialog=matched?.name==="stop"?null:C.foremanDialog?.(im);
-      if(workerDialog){
-        if(Date.now()-foremanAt>=2000){
-          clearMarks();await tap(workerDialog.point,im,250,active,"mouse");
+      const successHome=matched?.name==="stop"?null:C.successHome?.(im);
+      if(successHome){
+        if(Date.now()-completedClickAt>=4000){
+          clearMarks();await tap(successHome,im,250,active,"mouse");
           if(!active())return;
-          foremanAt=Date.now();actions++;
+          completedClickAt=Date.now();challengeClickAt=0;homeClickAt=0;actions++;
+          challengeNavigator.completed();persistProgress();
+          config=null;policy=new C.Policy();unlockFlow.reset();
+          transitioning=true;transitionUntil=Date.now()+20000;
+          record("success-return-home",{point:successHome});
+        }
+        message("挑战成功 · 返回首页，继续下一关");
+        if(active())setTimeout(()=>loop(id),900);
+        return;
+      }
+      const confirm=matched?.name==="stop"?null:C.certificateConfirm(im);
+      const workerDialog=matched?.name==="stop"?null:C.foremanDialog?.(im,challengeNavigator.target(),reselectForeman,foremanScanDirection);
+      if(workerDialog){
+        if(workerDialog.kind==="scan-right"){
+          foremanScanDirection="right";
+          if(active())setTimeout(()=>loop(id),300);
+          return;
+        }
+        if(Date.now()-foremanAt>=2000){
+          const key=`${workerDialog.kind}:${workerDialog.foreman||""}:${workerDialog.point.map(n=>Math.round(n)).join(",")}`;
+          if(key!==foremanTapKey){foremanTapKey=key;foremanTapAttempts=0;}
+          const inputMode=foremanTapAttempts%2?"touch":"mouse";
+          clearMarks();await tap(workerDialog.point,im,350,active,inputMode);
+          if(!active())return;
+          foremanAt=Date.now();actions++;foremanTapAttempts++;
+          countText.textContent=`${actions} 次`;
+          if(workerDialog.kind==="foreman-unavailable"){
+            challengeNavigator.skip();persistProgress();
+            skipDetail=true;
+            reselectForeman=true;foremanScanDirection="left";challengeClickAt=0;
+          }
+          if(workerDialog.kind==="select")reselectForeman=false;
+          if(workerDialog.kind==="foreman-cancel"){
+            reselectForeman=true;
+            challengeNavigator.started=false;persistProgress();
+            foremanPicked=false;
+          }
           if(workerDialog.kind==="immediate-challenge"){
+            reselectForeman=false;
+            challengeNavigator.foreman=workerDialog.foreman;
             challengeNavigator.started=true;persistProgress();
             config=null;policy=new C.Policy();unlockFlow.reset();
             transitioning=true;transitionUntil=Date.now()+20000;
           }
-          record("foreman-dialog",workerDialog);
+          record("foreman-dialog",{...workerDialog,inputMode,attempt:foremanTapAttempts});
         }
-        message(workerDialog.kind==="foreman-right"?"切换到羊胖妹":
-          workerDialog.kind==="select"?"选择羊胖妹":"立即挑战 · 等待关卡");
+        message(workerDialog.kind==="foreman-unavailable"?"没有所需工头 · 取消并跳过本关":
+          workerDialog.kind==="foreman-cancel"?"工头不符合 · 返回重新选择":
+          ["foreman-right","foreman-left"].includes(workerDialog.kind)?"切换到本关尚未完成的工头":
+          workerDialog.kind==="select"?"选择羊胖妹或小骆驼":"立即挑战 · 等待关卡");
         if(active())setTimeout(()=>loop(id),900);
         return;
       }
-      const completed=matched?.name==="stop"||
+      const allowedDetails=matched?.name==="stop"?null:C.completedAllowedDetails?.(im);
+      const completed=challengeNavigator.dual?allowedDetails?.point:matched?.name==="stop"||
         (challengeNavigator.selected!==null&&!challengeNavigator.started)?null:C.completedChallenge?.(im);
       if(completed){
         if(Date.now()-completedClickAt>=4000){
-          clearMarks();await tap(completed,im,250,active,"mouse");
+          const inputMode=completedCancelAttempts%2?"touch":"mouse";
+          clearMarks();await tap(completed,im,350,active,inputMode);
           if(!active())return;
+          completedCancelAttempts++;
+          countText.textContent=`${actions+1} 次`;
           completedClickAt=Date.now();challengeClickAt=0;actions++;
-          challengeNavigator.completed();
+          if(allowedDetails&&challengeNavigator.dual)challengeNavigator.skip();
+          else challengeNavigator.completed();
           persistProgress();
-          record("completed-challenge-cancel",{point:completed});
+          record("completed-challenge-cancel",{point:completed,inputMode,attempt:completedCancelAttempts});
         }
         message("已完成关卡 · 取消详情，继续下一关");
         if(active())setTimeout(()=>loop(id),900);
         return;
       }
       const challengeConfirm=matched?.name==="stop"?null:C.challengeConfirm?.(im);
+      const unavailable=matched?.name==="stop"?null:C.unavailableDetails?.(im);
+      if(unavailable){
+        if(Date.now()-completedClickAt>=4000){
+          await tap(unavailable,im,350,active,completedCancelAttempts%2?"touch":"mouse");
+          if(!active())return;
+          completedClickAt=Date.now();completedCancelAttempts++;actions++;
+          challengeNavigator.skip();persistProgress();skipDetail=true;
+          countText.textContent=`${actions} 次`;
+          record("no-target-foreman",{point:unavailable});
+        }
+        message("本关只有非目标工头 · 取消并进入下一关");
+        if(active())setTimeout(()=>loop(id),900);
+        return;
+      }
+      if(skipDetail&&challengeConfirm){
+        const whites=C.components(im,(r,g,b)=>Math.min(r,g,b)>225);
+        const cancel=whites.find(c=>Math.abs(c.x+c.w/2-challengeConfirm[0])<c.w*.1&&
+          c.y>challengeConfirm[1]&&c.w/c.h>3&&c.w/c.h<4.6&&
+          c.y-challengeConfirm[1]<c.h*3);
+        if(cancel){
+          await tap([cancel.x+cancel.w/2,cancel.y+cancel.h/2],im,250,active,"mouse");
+          if(!active())return;
+          message("取消关卡详情 · 返回列表选择下一关");
+          if(active())setTimeout(()=>loop(id),900);
+          return;
+        }
+      }
       const foreman=null;
       if(foreman&&!foremanPicked){
         clearMarks();await tap(foreman,im,250,active,"mouse");
@@ -348,6 +423,7 @@
         return;
       }
       const menu=matched?.name==="stop"?null:C.challengeMenu?.(im);
+      if(menu){skipDetail=false;completedCancelAttempts=0;}
       const navigation=menu?challengeNavigator.decide(menu):null;
       if(menu)persistProgress();
       if(navigation?.wait){
@@ -363,7 +439,7 @@
           if(!active())return;
           challengeClickAt=Date.now();actions++;config=null;policy=new C.Policy();
           if(navigation){challengeNavigator.clicked(navigation);persistProgress();}
-          if(navigation){foremanPicked=false;foremanAt=0;}
+          if(navigation){foremanPicked=false;foremanAt=0;reselectForeman=true;foremanScanDirection="left";}
           if(challengeConfirm){challengeNavigator.started=true;persistProgress();}
           revivalUsed=false;revivalAt=0;
           unlockFlow.reset();transitioning=true;transitionUntil=Date.now()+20000;
@@ -544,10 +620,6 @@
         }
       }
       if(!matched&&(!config||recoveryAt)){
-        if(recoveryAt>Date.now()){
-          message("等待游戏恢复 · 稍后自动继续");
-          if(active())setTimeout(()=>loop(id),2000);return;
-        }
         let restored=null;
         if(!restored){
           try{
@@ -556,6 +628,10 @@
           }catch{}
         }
         if(!restored)restored=C.refreshSupply?.(im,config)||null;
+        if(!restored&&recoveryAt>Date.now()){
+          message("等待游戏恢复 · 正在检查画面");
+          if(active())setTimeout(()=>loop(id),900);return;
+        }
         if(restored){
           config=restored;columns.value=String(restored.columns);persist();
         }else{
@@ -577,6 +653,18 @@
         }
         message("已匹配录入按钮");
       }else{
+        if(!policy.pending){
+          const current=C.observe(im,config);
+          if(current.empty.length&&current.boxes.length<=2){
+            const refreshed=C.refreshSupply?.(im,config);
+            if(refreshed&&(refreshed.columns!==config.columns||
+              Math.hypot(refreshed.first[0]-config.first[0],refreshed.first[1]-config.first[1])>3)){
+              config=refreshed;columns.value=String(config.columns);persist();
+              policy=new C.Policy();
+              record("tail-supply-relocated",{first:config.first,columns:config.columns});
+            }
+          }
+        }
         const o=C.observe(im,config),a=policy.decide(o,Date.now());
         lastObservation=o;
         record("decision",{empty:[...o.empty],boxes:o.boxes,scores:o.scores,
@@ -658,7 +746,7 @@
       image=canvas.toDataURL("image/png");
     }
     const observation=lastObservation?{...lastObservation,signature:undefined,supply:undefined}:null;
-    const diagnostic={version:"0.2.38",time:new Date().toISOString(),status:status.textContent,
+    const diagnostic={version:"0.2.55",time:new Date().toISOString(),status:status.textContent,
       running,actions,frameTime:lastFrameAt,image,observation,captureError,history:[...history]};
     const url=URL.createObjectURL(new Blob([JSON.stringify({config,templates,diagnostic},null,2)],{type:"application/json"}));
     const a=document.createElement("a");a.href=url;a.download="animal-bricks-settings.json";a.click();
@@ -687,7 +775,7 @@
       .compact:hover,.compact:focus-within{opacity:.85}
       @media(max-width:480px){.panel{width:244px;padding:8px;top:max(8px,env(safe-area-inset-top));bottom:auto}button{width:32px;height:34px}.row{gap:5px}.tip{bottom:auto;top:calc(100% + 6px)}}
     </style>
-    <section class="panel compact"><header><span>搬砖助手 0.2.38</span><span id="count" class="muted">0 次</span>${button("collapse","chevron","展开搬砖助手")}</header>
+    <section class="panel compact"><header><span>搬砖助手 0.2.55</span><span id="count" class="muted">0 次</span>${button("collapse","chevron","展开搬砖助手")}</header>
       <div class="body"><div class="row">${button("locate","locate","自动定位")}${button("manual","hand","手动定位")}${button("verify","check","确认定位")}${button("start","play","开始或暂停")}${button("templates","image","画面设置")}${button("export","download","导出现场诊断")}</div>
       <div class="row settings"><label>箱子<select id="columns"><option value="3">3 列</option><option value="4">4 列</option><option value="5">5 列</option></select></label>
       <label>时限<select id="hours"><option value="1080">18 小时</option><option value="5">5 分钟</option><option value="30">30 分钟</option><option value="60">1 小时</option><option value="1440">24 小时</option></select></label></div>
